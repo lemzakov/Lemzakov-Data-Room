@@ -277,7 +277,7 @@ test('servePageAsset serves a public page image with a short cache', async () =>
   assert.equal(served, true);
   assert.equal(res.statusCode, 200);
   assert.equal(res.headers['content-type'], 'image/png');
-  assert.equal(res.headers['cache-control'], 'public, max-age=300');
+  assert.equal(res.headers['cache-control'], 'public, max-age=300, stale-while-revalidate=86400');
   assert.equal(res.headers['x-content-type-options'], 'nosniff');
   assert.deepEqual(res.body, PNG);
 });
@@ -311,7 +311,7 @@ test('servePageAsset sends a signed-in but unapproved visitor to request access'
   assert.equal(res.headers.location, '/request-access?slug=deck');
 });
 
-test('servePageAsset serves an approved visitor and never lets a cache keep it', async () => {
+test('servePageAsset serves an approved visitor and makes every reuse re-pass the ACL', async () => {
   const res = fakeRes();
   await servePageAsset({ method: 'GET' }, res, {
     slug: 'deck',
@@ -322,7 +322,7 @@ test('servePageAsset serves an approved visitor and never lets a cache keep it',
   });
 
   assert.equal(res.statusCode, 200);
-  assert.equal(res.headers['cache-control'], 'private, no-store');
+  assert.equal(res.headers['cache-control'], 'private, no-cache');
   assert.deepEqual(res.body, PNG);
 });
 
@@ -349,4 +349,253 @@ test('servePageAsset answers HEAD without a body and declines a miss', async () 
   });
   assert.equal(served, false, 'a miss leaves the response for the caller to handle');
   assert.equal(miss.ended, false);
+});
+
+// --- Performance: streaming, ETags, parallel lookups, batched writes --------
+
+const { Readable } = require('stream');
+const { PassThrough } = require('stream');
+const {
+  startPageAssetLookup, sendPageAsset, formatEtag, etagMatches
+} = require('../lib/asset-serve');
+
+// A blob fake that exposes the streaming/conditional surface lib/blob-storage has.
+function streamingBlob(files = {}) {
+  const calls = { open: [], cancelled: 0 };
+  return {
+    calls,
+    blobEnabled: () => true,
+    async openAsset(slug, name, { ifNoneMatch } = {}) {
+      calls.open.push({ slug, name, ifNoneMatch });
+      const body = files[`${slug}/${name}`];
+      if (!body) return null;
+      const etag = `"etag-${name}"`;
+      if (ifNoneMatch === etag) return { statusCode: 304, stream: null, etag, size: null, contentType: '' };
+      const stream = Readable.toWeb(Readable.from([body]));
+      const cancel = stream.cancel.bind(stream);
+      stream.cancel = (...a) => { calls.cancelled += 1; return cancel(...a); };
+      return { statusCode: 200, stream, etag, size: body.length, contentType: 'application/octet-stream' };
+    }
+  };
+}
+
+// A response that is a real writable stream, so the body can be piped to it.
+function streamRes() {
+  const res = new PassThrough();
+  res.statusCode = 0;
+  res.headers = {};
+  res.setHeader = (k, v) => { res.headers[k.toLowerCase()] = v; };
+  const chunks = [];
+  res.on('data', (c) => chunks.push(c));
+  res.collected = () => Buffer.concat(chunks);
+  return res;
+}
+
+test('openImage refuses non-image names before touching the store', async () => {
+  const blob = streamingBlob({ 'memo/data.json': Buffer.from('{}') });
+  assert.equal(await assets.openImage('memo', 'data.json', {}, { blob }), null);
+  assert.equal(await assets.openImage('memo', '../x.png', {}, { blob }), null);
+  assert.equal(blob.calls.open.length, 0);
+});
+
+test('openImage reports the extension-derived type, not the stored one', async () => {
+  const blob = streamingBlob({ 'memo/a.png': PNG });
+  const found = await assets.openImage('memo', 'a.png', {}, { blob });
+  assert.equal(found.statusCode, 200);
+  assert.equal(found.contentType, 'image/png');
+  assert.equal(found.size, PNG.length);
+});
+
+test('a public image is streamed with an ETag and Content-Length', async () => {
+  const blob = streamingBlob({ 'memo/chart.png': PNG });
+  const res = streamRes();
+  const served = await servePageAsset({ method: 'GET', headers: {} }, res, {
+    slug: 'memo',
+    relPath: 'chart.png',
+    assets: { openImage: (s, n, o) => assets.openImage(s, n, o, { blob }) },
+    readAcl: async () => null,
+    readSession: async () => null
+  });
+  assert.equal(served, true);
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.headers.etag, '"etag-chart.png"');
+  assert.equal(res.headers['content-length'], String(PNG.length));
+  assert.equal(res.headers['content-type'], 'image/png');
+  assert.deepEqual(res.collected(), PNG);
+});
+
+test('a revalidation with a matching ETag gets a bodiless 304 — and the store sends no body either', async () => {
+  const blob = streamingBlob({ 'memo/chart.png': PNG });
+  const res = fakeRes();
+  await servePageAsset({ method: 'GET', headers: { 'if-none-match': '"etag-chart.png"' } }, res, {
+    slug: 'memo',
+    relPath: 'chart.png',
+    assets: { openImage: (s, n, o) => assets.openImage(s, n, o, { blob }) },
+    readAcl: async () => null,
+    readSession: async () => null
+  });
+  assert.equal(res.statusCode, 304);
+  assert.equal(res.body, undefined);
+  assert.equal(blob.calls.open[0].ifNoneMatch, '"etag-chart.png"', 'the store is asked conditionally');
+});
+
+test('a 304 is never handed to a visitor the restricted page does not allow', async () => {
+  const blob = streamingBlob({ 'deck/chart.png': PNG });
+  const res = fakeRes();
+  await servePageAsset({ method: 'GET', headers: { 'if-none-match': '"etag-chart.png"' } }, res, {
+    slug: 'deck',
+    relPath: 'chart.png',
+    assets: { openImage: (s, n, o) => assets.openImage(s, n, o, { blob }) },
+    readAcl: async () => ({ protected: true, allow: ['a@x.com'] }),
+    readSession: async () => ({ session: { email: 'revoked@x.com' } })
+  });
+  assert.equal(res.statusCode, 302);
+  assert.equal(res.headers.location, '/request-access?slug=deck');
+});
+
+test('a redirected visitor never leaves the image stream open', async () => {
+  const blob = streamingBlob({ 'deck/chart.png': PNG });
+  const res = fakeRes();
+  await servePageAsset({ method: 'GET', headers: {} }, res, {
+    slug: 'deck',
+    relPath: 'chart.png',
+    assets: { openImage: (s, n, o) => assets.openImage(s, n, o, { blob }) },
+    readAcl: async () => ({ protected: true, allow: [] }),
+    readSession: async () => null
+  });
+  assert.equal(res.statusCode, 302);
+  assert.equal(blob.calls.cancelled, 1);
+});
+
+test('the image download overlaps the ACL and session reads instead of waiting on them', async () => {
+  const order = [];
+  const gate = (label, value, ms) => new Promise((r) => {
+    order.push(`start:${label}`);
+    setTimeout(() => { order.push(`end:${label}`); r(value); }, ms);
+  });
+  const res = fakeRes();
+  await servePageAsset({ method: 'GET', headers: {} }, res, {
+    slug: 'deck',
+    relPath: 'chart.png',
+    assets: { openImage: () => gate('image', { statusCode: 200, body: PNG, size: PNG.length, contentType: 'image/png', etag: '' }, 20) },
+    readAcl: () => gate('acl', { protected: true, allow: ['a@x.com'] }, 5),
+    readSession: () => gate('session', { session: { email: 'a@x.com' } }, 5)
+  });
+  assert.equal(res.statusCode, 200);
+  assert.deepEqual(order.slice(0, 3).sort(), ['start:acl', 'start:image', 'start:session']);
+});
+
+test('a lookup that a project wins is cancelled and never reads the ACL', async () => {
+  const blob = streamingBlob({ 'site/logo.png': PNG });
+  let aclReads = 0;
+  const lookup = startPageAssetLookup({ headers: {} }, {
+    slug: 'site',
+    relPath: 'logo.png',
+    assets: { openImage: (s, n, o) => assets.openImage(s, n, o, { blob }) },
+    readAcl: async () => { aclReads += 1; return null; },
+    readSession: async () => null
+  });
+  lookup.cancel();
+  await lookup.image;
+  await new Promise((r) => setImmediate(r));
+  assert.equal(aclReads, 0);
+  assert.equal(blob.calls.cancelled, 1);
+  assert.equal(startPageAssetLookup({ headers: {} }, { slug: 'site', relPath: 'index.html' }), null,
+    'a non-image path starts no lookup at all');
+  assert.equal(await sendPageAsset({}, fakeRes(), null), false);
+});
+
+test('ETag helpers quote bare values and compare weakly', () => {
+  assert.equal(formatEtag('abc'), '"abc"');
+  assert.equal(formatEtag('"abc"'), '"abc"');
+  assert.equal(formatEtag(''), '');
+  assert.equal(etagMatches('W/"abc", "x"', '"abc"'), true);
+  assert.equal(etagMatches('*', '"abc"'), true);
+  assert.equal(etagMatches('"nope"', '"abc"'), false);
+  assert.equal(etagMatches('', '"abc"'), false);
+});
+
+test('attachImages validates every image before storing any', async () => {
+  const blob = fakeBlob();
+  await assert.rejects(
+    () => assets.attachImages('memo', [
+      { name: 'ok.png', data: PNG.toString('base64') },
+      { name: 'bad.exe', data: PNG.toString('base64') }
+    ], { blob }),
+    /Image "bad\.exe": Unsupported image type/
+  );
+  assert.equal(blob.store.size, 0, 'nothing is half-stored');
+});
+
+test('attachImages uploads in parallel and writes a repeated name once', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  let writes = 0;
+  const blob = {
+    blobEnabled: () => true,
+    async saveAsset() {
+      writes += 1;
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight -= 1;
+    }
+  };
+  const data = PNG.toString('base64');
+  const uploads = await assets.attachImages('memo', [
+    { name: 'a.png', data }, { name: 'b.png', data }, { name: 'c.png', data },
+    { name: 'd.png', data }, { name: 'A.PNG', data }
+  ], { blob });
+  assert.ok(peak > 1, `uploads ran concurrently (peak ${peak})`);
+  assert.equal(writes, 4, 'a.png and A.PNG are the same stored image');
+  assert.deepEqual(uploads.map((u) => u.original), ['a.png', 'b.png', 'c.png', 'd.png', 'A.PNG']);
+  assert.equal(uploads[4].path, '/memo/a.png');
+});
+
+test('mapLimit caps concurrency and preserves order', async () => {
+  let inFlight = 0;
+  let peak = 0;
+  const out = await assets.mapLimit([1, 2, 3, 4, 5, 6, 7], 3, async (n) => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 2));
+    inFlight -= 1;
+    return n * 2;
+  });
+  assert.equal(peak, 3);
+  assert.deepEqual(out, [2, 4, 6, 8, 10, 12, 14]);
+});
+
+test('linkImagesInHtml never reads "$" in a target path as a replacement pattern', () => {
+  const { html } = assets.linkImagesInHtml('<img src="a.png">', [{ original: 'a.png', name: 'a.png', path: '/x$&y/a.png' }]);
+  assert.equal(html, '<img src="/x$&y/a.png">');
+});
+
+test('deleteAllImages removes a page\'s images in one batched call', async () => {
+  const batches = [];
+  const blob = {
+    blobEnabled: () => true,
+    listAssets: async () => [{ name: 'a.png' }, { name: 'b.png' }],
+    deleteAssets: async (slug, names) => { batches.push([slug, names]); },
+    deleteAsset: async () => { throw new Error('per-image delete should not be used'); }
+  };
+  assert.equal(await assets.deleteAllImages('memo', { blob }), 2);
+  assert.deepEqual(batches, [['memo', ['a.png', 'b.png']]]);
+});
+
+test('readRawBody refuses an oversized body without reading it all', async () => {
+  const { readRawBody } = require('../lib/http');
+  await assert.rejects(
+    () => readRawBody({ headers: { 'content-length': '999' }, [Symbol.asyncIterator]: async function* () { throw new Error('read'); } }, { maxBytes: 10 }),
+    (err) => err.statusCode === 413
+  );
+  let pulled = 0;
+  const req = {
+    headers: {},
+    async *[Symbol.asyncIterator]() { for (let i = 0; i < 100; i++) { pulled += 1; yield Buffer.alloc(4); } }
+  };
+  await assert.rejects(() => readRawBody(req, { maxBytes: 10 }), (err) => err.statusCode === 413);
+  assert.ok(pulled < 5, 'stopped as soon as the limit was passed');
+  const ok = await readRawBody({ headers: {}, async *[Symbol.asyncIterator]() { yield Buffer.from('ab'); yield Buffer.from('c'); } }, { maxBytes: 10 });
+  assert.equal(ok.toString(), 'abc');
 });

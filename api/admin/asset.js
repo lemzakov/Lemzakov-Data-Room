@@ -97,15 +97,19 @@ module.exports = async function handler(req, res) {
       slug = normalizeSlug(req.query.slug || '');
       name = String(req.query.name || '');
       const contentType = String(req.headers['content-type'] || '');
-      const body = await readRawBody(req);
+      let body;
+      try {
+        // Stops reading the moment the body passes the limit, rather than
+        // buffering an oversized upload in full just to reject it.
+        body = await readRawBody(req, { maxBytes: MAX_IMAGE_BYTES });
+      } catch (error) {
+        if (error.statusCode === 413) {
+          return sendJson(res, 413, { ok: false, error: error.message.replace('Request body', 'Image') });
+        }
+        throw error;
+      }
       if (!body.length) {
         return sendJson(res, 400, { ok: false, error: 'Empty request body' });
-      }
-      if (body.length > MAX_IMAGE_BYTES) {
-        return sendJson(res, 413, {
-          ok: false,
-          error: `Image is ${(body.length / 1048576).toFixed(2)} MB; the limit is ${MAX_IMAGE_BYTES / 1048576} MB.`
-        });
       }
       payload = { data: body, contentType };
     }

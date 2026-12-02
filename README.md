@@ -216,9 +216,20 @@ slug is an ordinary page.
 **Access is not stored per image.** Every image request re-reads the *page's* ACL,
 so an image is exactly as visible as the page it belongs to — restricting the
 page restricts its images in the same instant, with no second list to keep in
-sync. A public page's images are cacheable for five minutes; a restricted page's
-are `private, no-store` and, like the page, bounce an unapproved visitor into
-Google sign-in.
+sync. A public page's images are fresh for five minutes
+(`public, max-age=300, stale-while-revalidate=86400`); a restricted page's are
+`private, no-cache`, so a browser must revalidate — and re-pass the ACL — before
+every reuse, and, like the page, an unapproved visitor is bounced into Google
+sign-in.
+
+**Images are fast to serve.** The image body is streamed from Blob straight to
+the client (never buffered in the function), every response carries an `ETag`,
+and a reload is a bodiless `304` — Blob itself is asked conditionally, so it does
+not send the body either. The image download runs alongside the project lookup,
+and the ACL and session reads overlap it, instead of four sequential round trips.
+Uploads in one `publish_page` are validated up front (nothing is half-stored if
+one is bad) and then written in parallel; deleting a page removes its images in
+batched requests.
 
 **A page and its images publish in one call.** Pass `images` to `publish_page`
 (or to `POST /api/admin/page`) and write the HTML against the plain file names —

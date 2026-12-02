@@ -111,19 +111,31 @@ async function main() {
     process.exit(2);
   }
 
-  const results = [];
-  for (const [index, file] of files.entries()) {
-    const body = fs.readFileSync(file);
-    const name = names[index] || path.basename(file);
-    const contentType = CONTENT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
-    const res = await fetch(
-      `${endpoint}?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(name)}`,
-      { method: 'POST', headers: Object.assign({ 'Content-Type': contentType }, auth), body }
-    );
-    const data = await readJson(res);
-    results.push(data);
-    console.error(`uploaded ${file} -> ${data.path}`);
+  // Each file is one request; several run at once (order of the output still
+  // follows the order of --file). Files are read lazily per upload, so a large
+  // batch never sits in memory all at once.
+  const CONCURRENCY = 4;
+  const results = new Array(files.length);
+  let next = 0;
+  async function lane() {
+    while (next < files.length) {
+      const index = next++;
+      const file = files[index];
+      const body = await fs.promises.readFile(file);
+      const name = names[index] || path.basename(file);
+      const contentType = CONTENT_TYPES[path.extname(file).toLowerCase()] || 'application/octet-stream';
+      const res = await fetch(
+        `${endpoint}?slug=${encodeURIComponent(slug)}&name=${encodeURIComponent(name)}`,
+        { method: 'POST', headers: Object.assign({ 'Content-Type': contentType }, auth), body }
+      );
+      const data = await readJson(res).catch((err) => {
+        throw new Error(`${file}: ${err.message}`);
+      });
+      results[index] = data;
+      console.error(`uploaded ${file} -> ${data.path}`);
+    }
   }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, files.length) }, lane));
   console.log(JSON.stringify(results.length === 1 ? results[0] : results, null, 2));
 }
 

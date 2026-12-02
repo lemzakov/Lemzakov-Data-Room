@@ -250,3 +250,65 @@ test('readProjectFile fills in a content type when Blob did not record one', asy
   const file = await projectStorage.readProjectFile('p', 'a.css', { blob: b });
   assert.equal(file.contentType, 'text/css; charset=utf-8');
 });
+
+// --- Streaming / conditional reads and batched deletes ----------------------
+
+function withFakeSdk(fake, fn) {
+  const sdkPath = require.resolve('@vercel/blob');
+  const modPath = require.resolve('../lib/blob-storage');
+  const savedSdk = require.cache[sdkPath];
+  const savedToken = process.env.BLOB_READ_WRITE_TOKEN;
+  require.cache[sdkPath] = { id: sdkPath, filename: sdkPath, loaded: true, exports: fake };
+  delete require.cache[modPath];
+  process.env.BLOB_READ_WRITE_TOKEN = 'vercel_blob_rw_test';
+  const fresh = require('../lib/blob-storage');
+  return Promise.resolve(fn(fresh)).finally(() => {
+    if (savedSdk) require.cache[sdkPath] = savedSdk; else delete require.cache[sdkPath];
+    delete require.cache[modPath];
+    if (savedToken === undefined) delete process.env.BLOB_READ_WRITE_TOKEN;
+    else process.env.BLOB_READ_WRITE_TOKEN = savedToken;
+  });
+}
+
+test('openAsset streams the body and passes ifNoneMatch through', async () => {
+  const seen = [];
+  const stream = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([1, 2])); c.close(); } });
+  await withFakeSdk({
+    async get(pathname, opts) {
+      seen.push({ pathname, ifNoneMatch: opts.ifNoneMatch });
+      if (opts.ifNoneMatch === '"e1"') {
+        return { statusCode: 304, stream: null, blob: { etag: '"e1"', contentType: null, size: null } };
+      }
+      return { statusCode: 200, stream, blob: { etag: '"e1"', contentType: 'image/png', size: 2 } };
+    }
+  }, async (b) => {
+    const full = await b.openAsset('memo', 'a.png');
+    assert.equal(full.statusCode, 200);
+    assert.equal(full.size, 2);
+    assert.equal(full.etag, '"e1"');
+    assert.ok(full.stream, 'a stream, not a buffered body');
+    const notModified = await b.openAsset('memo', 'a.png', { ifNoneMatch: '"e1"' });
+    assert.equal(notModified.statusCode, 304);
+    assert.equal(notModified.stream, null);
+    assert.deepEqual(seen.map((s) => s.pathname), ['asset/memo/a.png', 'asset/memo/a.png']);
+    assert.equal(seen[0].ifNoneMatch, undefined);
+  });
+});
+
+test('openAsset reports a miss as null', async () => {
+  await withFakeSdk({ async get() { return null; } }, async (b) => {
+    assert.equal(await b.openAsset('memo', 'gone.png'), null);
+  });
+});
+
+test('deleteAssets batches pathnames into as few requests as possible', async () => {
+  const calls = [];
+  await withFakeSdk({ async del(paths) { calls.push(paths); } }, async (b) => {
+    const names = Array.from({ length: 150 }, (_, i) => `i${i}.png`);
+    assert.equal(await b.deleteAssets('memo', names), 150);
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].length, 100);
+  assert.equal(calls[0][0], 'asset/memo/i0.png');
+  assert.equal(calls[1].length, 50);
+});

@@ -12,7 +12,7 @@
 
 const { getProject } = require('../lib/projects');
 const { serveProject } = require('../lib/project-serve');
-const { servePageAsset } = require('../lib/asset-serve');
+const { startPageAssetLookup, sendPageAsset } = require('../lib/asset-serve');
 
 module.exports = async function handler(req, res) {
   if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -27,10 +27,17 @@ module.exports = async function handler(req, res) {
   }
 
   try {
+    // The project lookup and the image lookups (image, page ACL, session) are
+    // started together rather than one after another: for a page image that
+    // saves a full Redis round trip before the first byte. The image lookup is
+    // only started when the path has an image's shape, and its body is
+    // streamed, so if a project wins the speculative read is just cancelled.
+    //
     // A project lookup needs Redis. If it fails, treat the slug as "not a
     // project" and carry on: a public page's images have no Redis dependency of
     // their own and should keep serving, exactly as api/serve.js keeps serving
     // pages through a Redis hiccup.
+    const assetLookup = startPageAssetLookup(req, { slug, relPath: rawPath });
     let project = null;
     try {
       project = await getProject(slug);
@@ -38,11 +45,12 @@ module.exports = async function handler(req, res) {
       console.error('[project] lookup failed; trying page assets', { slug, message: error.message });
     }
     if (project) {
+      if (assetLookup) assetLookup.cancel();
       return serveProject(req, res, { project, rawPath });
     }
 
     // Not a project: this may be an image attached to the page at /<slug>.
-    if (await servePageAsset(req, res, { slug, relPath: rawPath })) {
+    if (await sendPageAsset(req, res, assetLookup)) {
       return undefined;
     }
 
